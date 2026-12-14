@@ -1,9 +1,9 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Histórico de Recibos
  */
-import * as db from './db.js?v=13';
-import * as utils from './utils.js?v=13';
-import { supabase } from './supabase.js?v=13';
+import * as db from './db.js?v=14';
+import * as utils from './utils.js?v=14';
+import { supabase } from './supabase.js?v=14';
 
 let unifiedList = [];
 let navigateToViewFn = null;
@@ -273,8 +273,13 @@ function renderHistoryTable(list) {
             tr.querySelector('.btn-delete').onclick = async () => {
                 const tipoLabel = isAdvance ? 'de adiantamento' : 'de folha';
                 if (confirm(`Deseja excluir permanentemente o recibo ${tipoLabel} de ${rec.funcionario_nome} referente a ${rec.competencia}?`)) {
-                    await db.deleteReceipt(rec.id);
-                    await loadHistory();
+                    try {
+                        await db.deleteReceipt(rec.id);
+                        await loadHistory();
+                    } catch (err) {
+                        console.error('[HISTÓRICO] Erro ao excluir recibo:', err);
+                        alert('Erro ao excluir recibo: ' + (err.message || 'Não foi possível conectar ao servidor.'));
+                    }
                 }
             };
         }

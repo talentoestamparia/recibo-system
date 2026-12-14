@@ -20,15 +20,33 @@
  *        return data;
  *    }
  */
-import { supabase } from './supabase.js?v=13';
-import * as remoteDb from './db_supabase.js?v=13';
+import { supabase } from './supabase.js?v=14';
+import * as remoteDb from './db_supabase.js?v=14';
 
 // Chaves do LocalStorage
 const KEYS = {
     EMPLOYEES: 'recibos_db_employees',
     RECEIPTS: 'recibos_db_receipts',
+    RECEIPTS_BACKUP: 'recibos_db_receipts_backup_before_sync',
+    RECEIPTS_UNMIGRATED: 'recibos_db_receipts_unmigrated',
     SETTINGS: 'recibos_db_settings'
 };
+
+const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+let hasCheckedReceiptMigration = false;
+let pendingReceiptMigration = null;
+
+function isUuid(val) {
+    return typeof val === 'string' && UUID_REGEX.test(val);
+}
+
+function normalizeName(name) {
+    return (name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .toUpperCase();
+}
 
 // Dados padrão iniciais (Seed)
 const DEFAULT_SETTINGS = {
@@ -118,16 +136,18 @@ const DEFAULT_RECEIPTS = [
     }
 ];
 
-// Helper: Inicializa banco de dados com dados padrão se estiver vazio
+// Helper: Inicializa banco de dados com dados padrão se estiver vazio (apenas modo offline)
 function initializeDB() {
     if (!localStorage.getItem(KEYS.SETTINGS)) {
         localStorage.setItem(KEYS.SETTINGS, JSON.stringify(DEFAULT_SETTINGS));
     }
-    if (!localStorage.getItem(KEYS.EMPLOYEES)) {
-        localStorage.setItem(KEYS.EMPLOYEES, JSON.stringify(DEFAULT_EMPLOYEES));
-    }
-    if (!localStorage.getItem(KEYS.RECEIPTS)) {
-        localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(DEFAULT_RECEIPTS));
+    if (!supabase) {
+        if (!localStorage.getItem(KEYS.EMPLOYEES)) {
+            localStorage.setItem(KEYS.EMPLOYEES, JSON.stringify(DEFAULT_EMPLOYEES));
+        }
+        if (!localStorage.getItem(KEYS.RECEIPTS)) {
+            localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(DEFAULT_RECEIPTS));
+        }
     }
 }
 
@@ -380,58 +400,560 @@ export async function deleteEmployee(id) {
     return true;
 }
 
-// --- RECIBOS ---
+// --- RECIBOS (SUPABASE + CACHE LOCAL) ---
+
+function roundMoney(value) {
+    return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function toValidIsoDate(year, month, day) {
+    const y = parseInt(year, 10);
+    const m = Math.min(12, Math.max(1, parseInt(month, 10)));
+    const maxDay = new Date(y, m, 0).getDate();
+    const d = Math.min(maxDay, Math.max(1, parseInt(day, 10)));
+    return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+function formatIsoToBR(isoDate) {
+    if (!isoDate || typeof isoDate !== 'string') return '';
+    const clean = isoDate.substring(0, 10);
+    const parts = clean.split('-');
+    if (parts.length !== 3) return isoDate;
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+function parseCompetenciaInfo(receipt) {
+    let year = null;
+    let month = null;
+
+    if (receipt.competencia && typeof receipt.competencia === 'string') {
+        const compMatch = receipt.competencia.trim().match(/^(\d{1,2})\/(\d{4})$/);
+        if (compMatch) {
+            month = parseInt(compMatch[1], 10);
+            year = parseInt(compMatch[2], 10);
+        }
+    }
+
+    if ((!year || !month) && receipt.periodo && typeof receipt.periodo === 'string') {
+        const periodMatch = receipt.periodo.match(/(\d{1,2})\/(\d{4})/);
+        if (periodMatch) {
+            month = parseInt(periodMatch[1], 10);
+            year = parseInt(periodMatch[2], 10);
+        }
+    }
+
+    if ((!year || !month) && receipt.data_emissao && typeof receipt.data_emissao === 'string') {
+        const isoMatch = receipt.data_emissao.match(/^(\d{4})-(\d{2})/);
+        if (isoMatch) {
+            year = parseInt(isoMatch[1], 10);
+            month = parseInt(isoMatch[2], 10);
+        }
+    }
+
+    if (!year || !month || month < 1 || month > 12) {
+        const today = new Date();
+        year = today.getFullYear();
+        month = today.getMonth() + 1;
+    }
+
+    const mm = String(month).padStart(2, '0');
+    const yyyy = String(year).padStart(4, '0');
+    return {
+        year,
+        month,
+        reference_month: `${yyyy}-${mm}-01`,
+        competencia: `${mm}/${yyyy}`
+    };
+}
+
+function parsePeriodDates(receipt, year, month) {
+    if (receipt.periodo && typeof receipt.periodo === 'string') {
+        const matches = [...receipt.periodo.matchAll(/(\d{1,2})\/(\d{1,2})\/(\d{4})/g)];
+        if (matches.length >= 2) {
+            const start = toValidIsoDate(matches[0][3], matches[0][2], matches[0][1]);
+            const end = toValidIsoDate(matches[1][3], matches[1][2], matches[1][1]);
+            return { period_start: start, period_end: end };
+        }
+    }
+
+    const lastDay = new Date(year, month, 0).getDate();
+    return {
+        period_start: toValidIsoDate(year, month, 1),
+        period_end: toValidIsoDate(year, month, lastDay)
+    };
+}
+
+function parseIssueDate(receipt, fallbackIso) {
+    if (receipt.data_emissao && typeof receipt.data_emissao === 'string') {
+        const trimmed = receipt.data_emissao.trim();
+        const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (isoMatch) {
+            return toValidIsoDate(isoMatch[1], isoMatch[2], isoMatch[3]);
+        }
+        const brMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+        if (brMatch) {
+            return toValidIsoDate(brMatch[3], brMatch[2], brMatch[1]);
+        }
+    }
+    return fallbackIso || new Date().toISOString().split('T')[0];
+}
+
+function mapRemoteReceiptToApp(remote, fallbackEmployeeName = '') {
+    const items = Array.isArray(remote.receipt_items)
+        ? [...remote.receipt_items].sort((a, b) => (a.display_order || 0) - (b.display_order || 0))
+        : [];
+
+    const vencimentos = [];
+    const descontos = [];
+    const adiantamentos = [];
+
+    items.forEach(item => {
+        const mapped = {
+            id: item.id,
+            descricao: item.description || '',
+            valor: parseFloat(item.amount || 0),
+            recorrente: Boolean(item.is_recurring)
+        };
+        if (item.item_type === 'earning') {
+            vencimentos.push(mapped);
+        } else if (item.item_type === 'deduction') {
+            descontos.push(mapped);
+        } else if (item.item_type === 'advance') {
+            adiantamentos.push(mapped);
+        }
+    });
+
+    let competencia = '';
+    if (remote.reference_month) {
+        const parts = String(remote.reference_month).substring(0, 10).split('-');
+        if (parts.length >= 2) {
+            competencia = `${parts[1]}/${parts[0]}`;
+        }
+    }
+
+    const periodo = (remote.period_start && remote.period_end)
+        ? `${formatIsoToBR(remote.period_start)} à ${formatIsoToBR(remote.period_end)}`
+        : '';
+
+    const receiptType = remote.receipt_type || 'payroll';
+    const employeeName = remote.employees?.name || fallbackEmployeeName || '';
+
+    return {
+        id: remote.id,
+        funcionario_id: remote.employee_id,
+        funcionario_nome: employeeName,
+        tipo_recibo: receiptType,
+        receipt_type: receiptType,
+        competencia,
+        periodo,
+        data_emissao: remote.issue_date ? String(remote.issue_date).substring(0, 10) : '',
+        vencimentos,
+        descontos,
+        adiantamentos,
+        total_vencimentos: parseFloat(remote.total_earnings || 0),
+        total_descontos: parseFloat(remote.total_deductions || 0),
+        valor_liquido: parseFloat(remote.net_amount || 0),
+        observacoes: remote.notes || '',
+        source_receipt_id: remote.source_receipt_id || null,
+        created_at: remote.created_at,
+        updated_at: remote.updated_at
+    };
+}
+
+function buildRemoteReceiptPayload(receipt, userId, resolvedEmployeeId) {
+    const { year, month, reference_month } = parseCompetenciaInfo(receipt);
+    const { period_start, period_end } = parsePeriodDates(receipt, year, month);
+    const issue_date = parseIssueDate(receipt, period_end);
+    const receiptType = (receipt.tipo_recibo === 'advance' || receipt.receipt_type === 'advance')
+        ? 'advance'
+        : 'payroll';
+
+    const itemsData = [];
+    let totalEarnings = 0;
+    let totalDeductions = 0;
+    let netAmount = 0;
+
+    if (receiptType === 'advance') {
+        const sourceAdvance = (Array.isArray(receipt.adiantamentos) && receipt.adiantamentos.length > 0)
+            ? receipt.adiantamentos
+            : (Array.isArray(receipt.vencimentos) ? receipt.vencimentos : []);
+
+        sourceAdvance.forEach((item, idx) => {
+            const desc = (item.descricao || '').trim();
+            const val = roundMoney(item.valor);
+            if (!desc && val === 0) return;
+            totalEarnings = roundMoney(totalEarnings + val);
+            itemsData.push({
+                item_type: 'advance',
+                description: desc || 'Adiantamento salarial',
+                amount: val,
+                is_recurring: item.recorrente !== undefined ? Boolean(item.recorrente) : true,
+                display_order: idx
+            });
+        });
+
+        totalDeductions = 0;
+        netAmount = totalEarnings;
+    } else {
+        const vencimentos = Array.isArray(receipt.vencimentos) ? receipt.vencimentos : [];
+        const descontos = Array.isArray(receipt.descontos) ? receipt.descontos : [];
+
+        vencimentos.forEach((item, idx) => {
+            const desc = (item.descricao || '').trim();
+            const val = roundMoney(item.valor);
+            if (!desc && val === 0) return;
+            totalEarnings = roundMoney(totalEarnings + val);
+            itemsData.push({
+                item_type: 'earning',
+                description: desc || 'Vencimento',
+                amount: val,
+                is_recurring: item.recorrente !== undefined ? Boolean(item.recorrente) : true,
+                display_order: idx
+            });
+        });
+
+        descontos.forEach((item, idx) => {
+            const desc = (item.descricao || '').trim();
+            const val = roundMoney(item.valor);
+            if (!desc && val === 0) return;
+            totalDeductions = roundMoney(totalDeductions + val);
+            itemsData.push({
+                item_type: 'deduction',
+                description: desc || 'Desconto',
+                amount: val,
+                is_recurring: item.recorrente !== undefined ? Boolean(item.recorrente) : false,
+                display_order: idx
+            });
+        });
+
+        netAmount = roundMoney(totalEarnings - totalDeductions);
+    }
+
+    const sourceIdCandidate = receipt.source_receipt_id || receipt.origemReciboId || null;
+
+    const receiptData = {
+        user_id: userId,
+        employee_id: resolvedEmployeeId,
+        reference_month,
+        period_start,
+        period_end,
+        issue_date,
+        total_earnings: totalEarnings,
+        total_deductions: totalDeductions,
+        net_amount: netAmount,
+        notes: receipt.observacoes || null,
+        source_receipt_id: isUuid(sourceIdCandidate) ? sourceIdCandidate : null,
+        receipt_type: receiptType
+    };
+
+    return { receiptData, itemsData };
+}
+
+function resolveEmployeeForReceipt(receipt, employeesList) {
+    if (!Array.isArray(employeesList) || employeesList.length === 0) {
+        return null;
+    }
+
+    const targetNormName = normalizeName(receipt.funcionario_nome);
+
+    // 1. Se funcionario_id é UUID, verificar correspondência na lista sincronizada
+    if (isUuid(receipt.funcionario_id)) {
+        const byId = employeesList.find(e => e.id === receipt.funcionario_id);
+        if (byId) {
+            // Se o usuário digitou manualmente o nome exato de outro funcionário sem usar o autocomplete
+            if (targetNormName && normalizeName(byId.nome) !== targetNormName) {
+                const byExactName = employeesList.find(e => normalizeName(e.nome) === targetNormName);
+                if (byExactName) return byExactName;
+            }
+            return byId;
+        }
+    }
+
+    // 2. Fallback: procurar pelo nome normalizado
+    if (targetNormName) {
+        const byName = employeesList.find(e => normalizeName(e.nome) === targetNormName);
+        if (byName) return byName;
+    }
+
+    return null;
+}
+
+function isUntouchedDefaultReceipt(rec) {
+    return rec && rec.id === 'rec-1' && rec.created_at === '2026-06-30T17:00:00.000Z' && rec.funcionario_nome === 'Kevin Eduardo';
+}
+
+async function migrateLocalReceiptsIfNeeded(remoteReceipts) {
+    if (hasCheckedReceiptMigration) return false;
+    if (pendingReceiptMigration) return pendingReceiptMigration;
+
+    pendingReceiptMigration = (async () => {
+        try {
+            const rawLocal = localStorage.getItem(KEYS.RECEIPTS);
+            if (!rawLocal) {
+                hasCheckedReceiptMigration = true;
+                return false;
+            }
+
+            const localList = JSON.parse(rawLocal);
+            if (!Array.isArray(localList) || localList.length === 0) {
+                hasCheckedReceiptMigration = true;
+                return false;
+            }
+
+            // Recibos locais antigos (sem UUID do Supabase e que não são o exemplo padrão intocado)
+            const localToMigrate = localList.filter(r => r && !isUuid(r.id) && !isUntouchedDefaultReceipt(r));
+            if (localToMigrate.length === 0) {
+                hasCheckedReceiptMigration = true;
+                return false;
+            }
+
+            // Criar backup de segurança antes de qualquer migração
+            if (!localStorage.getItem(KEYS.RECEIPTS_BACKUP)) {
+                localStorage.setItem(KEYS.RECEIPTS_BACKUP, rawLocal);
+            }
+
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) {
+                return false;
+            }
+
+            const employeesList = await getEmployees();
+            const existingKeys = new Set(
+                (remoteReceipts || []).map(r => `${r.employee_id}|${String(r.reference_month).substring(0, 7)}|${r.receipt_type || 'payroll'}`)
+            );
+
+            let migratedCount = 0;
+            const unmigrated = [];
+
+            for (const localRec of localToMigrate) {
+                try {
+                    const matchedEmp = resolveEmployeeForReceipt(localRec, employeesList);
+                    if (!matchedEmp || !isUuid(matchedEmp.id)) {
+                        console.warn('[DB MIGRATION] Funcionário não encontrado no Supabase para recibo local:', localRec.funcionario_nome, localRec.competencia);
+                        unmigrated.push(localRec);
+                        continue;
+                    }
+
+                    const { receiptData, itemsData } = buildRemoteReceiptPayload(localRec, user.id, matchedEmp.id);
+                    const key = `${receiptData.employee_id}|${receiptData.reference_month.substring(0, 7)}|${receiptData.receipt_type}`;
+
+                    // Não sobrescrever recibos que já existem no servidor
+                    if (existingKeys.has(key)) {
+                        continue;
+                    }
+
+                    await remoteDb.upsertReceiptInSupabase(null, receiptData, itemsData);
+                    existingKeys.add(key);
+                    migratedCount++;
+                } catch (err) {
+                    console.error('[DB MIGRATION] Erro ao migrar recibo local:', localRec.funcionario_nome, localRec.competencia, err.message);
+                    unmigrated.push(localRec);
+                }
+            }
+
+            if (unmigrated.length > 0) {
+                localStorage.setItem(KEYS.RECEIPTS_UNMIGRATED, JSON.stringify(unmigrated));
+            } else {
+                localStorage.removeItem(KEYS.RECEIPTS_UNMIGRATED);
+            }
+
+            hasCheckedReceiptMigration = true;
+            if (migratedCount > 0) {
+                console.log(`[DB MIGRATION] ${migratedCount} recibo(s) migrado(s) do navegador para o Supabase com sucesso.`);
+                return true;
+            }
+            return false;
+        } catch (err) {
+            console.error('[DB MIGRATION] Erro geral na migração de recibos locais:', err.message);
+            return false;
+        } finally {
+            pendingReceiptMigration = null;
+        }
+    })();
+
+    return pendingReceiptMigration;
+}
+
+function sortReceiptsDesc(list) {
+    return list.sort((a, b) => new Date(b.data_emissao || b.created_at || 0) - new Date(a.data_emissao || a.created_at || 0));
+}
 
 export async function getReceipts() {
-    return new Promise((resolve) => {
-        const data = localStorage.getItem(KEYS.RECEIPTS);
-        const list = data ? JSON.parse(data) : [];
-        // Ordenar por data de criação descrescente (mais recentes primeiro)
-        list.sort((a, b) => new Date(b.created_at || b.data_emissao) - new Date(a.created_at || a.data_emissao));
-        resolve(list);
-    });
+    if (supabase) {
+        let session = null;
+        try {
+            const res = await supabase.auth.getSession();
+            session = res.data.session;
+        } catch (err) {
+            console.error('[AUTH ERROR] Falha ao recuperar sessão para recibos:', err.message);
+        }
+
+        if (session) {
+            try {
+                let remoteList = await remoteDb.fetchReceiptsFromSupabase();
+                if (remoteList) {
+                    const didMigrate = await migrateLocalReceiptsIfNeeded(remoteList);
+                    if (didMigrate) {
+                        remoteList = await remoteDb.fetchReceiptsFromSupabase();
+                    }
+
+                    const mappedList = (remoteList || []).map(r => mapRemoteReceiptToApp(r));
+                    const sortedList = sortReceiptsDesc(mappedList);
+
+                    // Atualizar cache local somente após resposta válida do servidor
+                    localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(sortedList));
+                    console.log(`[DB STATUS] ${sortedList.length} recibo(s) sincronizado(s) com o Supabase.`);
+                    return sortedList;
+                }
+            } catch (err) {
+                console.error('[DB ERROR] Falha ao buscar recibos do Supabase:', err.message);
+                showConnectionWarning('Não foi possível sincronizar os recibos com o Supabase. Exibindo cópia local do cache.');
+
+                const data = localStorage.getItem(KEYS.RECEIPTS);
+                const list = data ? JSON.parse(data) : [];
+                return sortReceiptsDesc(list);
+            }
+        }
+    }
+
+    // Modo offline completo (sem Supabase ou sem login ativo)
+    const data = localStorage.getItem(KEYS.RECEIPTS);
+    const list = data ? JSON.parse(data) : [];
+    return sortReceiptsDesc(list);
 }
 
 export async function getReceiptById(id) {
-    return new Promise((resolve) => {
-        const data = localStorage.getItem(KEYS.RECEIPTS);
-        const list = data ? JSON.parse(data) : [];
-        const receipt = list.find(r => r.id === id);
-        resolve(receipt || null);
-    });
+    if (supabase && isUuid(id)) {
+        let session = null;
+        try {
+            const res = await supabase.auth.getSession();
+            session = res.data.session;
+        } catch (err) {
+            console.error('[AUTH ERROR] Falha ao recuperar sessão para buscar recibo:', err.message);
+        }
+
+        if (session) {
+            try {
+                const remote = await remoteDb.fetchReceiptByIdFromSupabase(id);
+                if (remote) {
+                    return mapRemoteReceiptToApp(remote);
+                }
+            } catch (err) {
+                console.error('[DB ERROR] Falha ao buscar recibo por ID no Supabase:', err.message);
+            }
+        }
+    }
+
+    const data = localStorage.getItem(KEYS.RECEIPTS);
+    const list = data ? JSON.parse(data) : [];
+    const receipt = list.find(r => r.id === id);
+    return receipt || null;
 }
 
 export async function saveReceipt(receipt) {
-    return new Promise((resolve) => {
-        const data = localStorage.getItem(KEYS.RECEIPTS);
-        let list = data ? JSON.parse(data) : [];
-        
-        if (receipt.id) {
-            // Editando existente ou salvando com ID atribuído
-            const index = list.findIndex(r => r.id === receipt.id);
-            if (index !== -1) {
-                list[index] = { ...list[index], ...receipt };
-            } else {
-                list.push(receipt);
+    if (supabase) {
+        let session = null;
+        try {
+            const res = await supabase.auth.getSession();
+            session = res.data.session;
+        } catch (err) {
+            console.error('[AUTH ERROR] Falha ao obter sessão para salvar recibo:', err.message);
+        }
+
+        if (session) {
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) throw new Error('Sessão inválida ou expirada no Supabase.');
+
+            const employeesList = await getEmployees();
+            const matchedEmployee = resolveEmployeeForReceipt(receipt, employeesList);
+
+            if (!matchedEmployee || !isUuid(matchedEmployee.id)) {
+                throw new Error('Funcionário não encontrado no cadastro do servidor. Selecione um funcionário cadastrado na lista antes de salvar o recibo.');
             }
+
+            const { receiptData, itemsData } = buildRemoteReceiptPayload(receipt, user.id, matchedEmployee.id);
+            const existingUuid = isUuid(receipt.id) ? receipt.id : null;
+
+            let savedRemote;
+            try {
+                savedRemote = await remoteDb.upsertReceiptInSupabase(existingUuid, receiptData, itemsData);
+                console.log('[DB STATUS] Recibo salvo com sucesso no Supabase:', savedRemote.id);
+            } catch (err) {
+                console.error('[DB ERROR] Falha ao salvar recibo no Supabase:', err.message);
+                throw new Error(err.message || 'O banco de dados remoto está indisponível. Não foi possível salvar o recibo no servidor.');
+            }
+
+            const savedAppReceipt = mapRemoteReceiptToApp(savedRemote, matchedEmployee.nome);
+
+            // Atualizar cache local somente após sucesso no Supabase
+            const data = localStorage.getItem(KEYS.RECEIPTS);
+            let list = data ? JSON.parse(data) : [];
+            const index = list.findIndex(r => r.id === savedAppReceipt.id);
+            if (index !== -1) {
+                list[index] = savedAppReceipt;
+            } else {
+                list.push(savedAppReceipt);
+            }
+            localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(sortReceiptsDesc(list)));
+
+            return savedAppReceipt;
+        }
+    }
+
+    // Modo offline completo (sem Supabase ou sem login ativo)
+    const data = localStorage.getItem(KEYS.RECEIPTS);
+    let list = data ? JSON.parse(data) : [];
+    
+    if (receipt.id) {
+        const index = list.findIndex(r => r.id === receipt.id);
+        if (index !== -1) {
+            list[index] = { ...list[index], ...receipt };
         } else {
-            // Novo
-            receipt.id = 'rec_' + Math.random().toString(36).substr(2, 9);
-            receipt.created_at = new Date().toISOString();
             list.push(receipt);
         }
-        
-        localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(list));
-        resolve(receipt);
-    });
+    } else {
+        receipt.id = 'rec_' + Math.random().toString(36).substr(2, 9);
+        receipt.created_at = new Date().toISOString();
+        list.push(receipt);
+    }
+    
+    localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(list));
+    return receipt;
 }
 
 export async function deleteReceipt(id) {
-    return new Promise((resolve) => {
-        const data = localStorage.getItem(KEYS.RECEIPTS);
-        let list = data ? JSON.parse(data) : [];
-        list = list.filter(r => r.id !== id);
-        localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(list));
-        resolve(true);
-    });
+    if (supabase) {
+        let session = null;
+        try {
+            const res = await supabase.auth.getSession();
+            session = res.data.session;
+        } catch (err) {
+            console.error('[AUTH ERROR] Falha ao obter sessão para excluir recibo:', err.message);
+        }
+
+        if (session) {
+            if (isUuid(id)) {
+                try {
+                    await remoteDb.deleteReceiptFromSupabase(id);
+                    console.log('[DB STATUS] Recibo excluído com sucesso do Supabase:', id);
+                } catch (err) {
+                    console.error('[DB ERROR] Falha ao excluir recibo no Supabase:', err.message);
+                    throw new Error('O banco de dados remoto está indisponível ou você não tem permissão para esta exclusão.');
+                }
+            }
+
+            const data = localStorage.getItem(KEYS.RECEIPTS);
+            let list = data ? JSON.parse(data) : [];
+            list = list.filter(r => r.id !== id);
+            localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(list));
+            return true;
+        }
+    }
+
+    // Modo offline completo (sem Supabase ou sem login ativo)
+    const data = localStorage.getItem(KEYS.RECEIPTS);
+    let list = data ? JSON.parse(data) : [];
+    list = list.filter(r => r.id !== id);
+    localStorage.setItem(KEYS.RECEIPTS, JSON.stringify(list));
+    return true;
 }

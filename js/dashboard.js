@@ -1,9 +1,9 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Dashboard
  */
-import * as db from './db.js';
-import * as utils from './utils.js';
-import { EXCEL_RECEIPTS } from './excel_data.js';
+import * as db from './db.js?v=14';
+import * as utils from './utils.js?v=14';
+import { EXCEL_RECEIPTS } from './excel_data.js?v=14';
 
 let cachedEmployees = [];
 let cachedReceipts = [];
@@ -305,7 +305,7 @@ export async function checkExcelImport(navigateToView) {
         const currentReceipts = await db.getReceipts();
         const pendingImport = EXCEL_RECEIPTS.filter(imported => {
             return !currentReceipts.some(curr => 
-                curr.funcionario_nome.toUpperCase().trim() === imported.funcionario_nome.toUpperCase().trim() &&
+                (curr.funcionario_nome || '').toUpperCase().trim() === imported.funcionario_nome.toUpperCase().trim() &&
                 curr.competencia === imported.competencia
             );
         });
@@ -344,42 +344,50 @@ export async function checkExcelImport(navigateToView) {
             btn.disabled = true;
             btn.innerText = 'Importando...';
             
-            // Importar funcionários e recibos
-            const employees = await db.getEmployees();
-            
-            for (const rec of pendingImport) {
-                // 1. Verificar se funcionário existe
-                let emp = employees.find(e => e.nome.toUpperCase().trim() === rec.funcionario_nome.toUpperCase().trim());
-                if (!emp) {
-                    // Encontrar o salário base nas linhas de vencimento
-                    let salario_base = 1620.0;
-                    const baseVenc = rec.vencimentos.find(v => v.descricao.toLowerCase().includes('salário base') || v.descricao.toLowerCase().includes('salario base'));
-                    if (baseVenc) {
-                        salario_base = baseVenc.valor;
+            try {
+                // Importar funcionários e recibos diretamente para o servidor (Supabase)
+                const employees = await db.getEmployees();
+                
+                for (const rec of pendingImport) {
+                    // 1. Verificar se funcionário existe
+                    let emp = employees.find(e => (e.nome || '').toUpperCase().trim() === rec.funcionario_nome.toUpperCase().trim());
+                    if (!emp) {
+                        // Encontrar o salário base nas linhas de vencimento
+                        let salario_base = 1620.0;
+                        const baseVenc = rec.vencimentos.find(v => v.descricao.toLowerCase().includes('salário base') || v.descricao.toLowerCase().includes('salario base'));
+                        if (baseVenc) {
+                            salario_base = baseVenc.valor;
+                        }
+                        
+                        // Criar funcionário
+                        emp = await db.saveEmployee({
+                            nome: rec.funcionario_nome,
+                            cargo: 'Auxiliar de Produção',
+                            cpf: '000.000.000-00',
+                            salario_base: salario_base,
+                            data_admissao: '2026-01-01',
+                            ferias_status: 'pendente',
+                            observacoes: 'Cadastrado automaticamente via importação de planilha Excel.'
+                        });
+                        employees.push(emp);
                     }
                     
-                    // Criar funcionário
-                    emp = await db.saveEmployee({
-                        nome: rec.funcionario_nome,
-                        cargo: 'Auxiliar de Produção',
-                        cpf: '000.000.000-00',
-                        salario_base: salario_base,
-                        data_admissao: '2026-01-01',
-                        ferias_status: 'pendente',
-                        observacoes: 'Cadastrado automaticamente via importação de planilha Excel.'
-                    });
-                    employees.push(emp);
+                    // Vincular ID do funcionário e salvar recibo
+                    const recCopy = JSON.parse(JSON.stringify(rec));
+                    recCopy.funcionario_id = emp.id;
+                    await db.saveReceipt(recCopy);
                 }
                 
-                // Vincular ID do funcionário e salvar recibo
-                rec.funcionario_id = emp.id;
-                await db.saveReceipt(rec);
+                alert('Importação concluída e salva no servidor com sucesso!');
+                const banner = document.getElementById('import-excel-banner');
+                if (banner) banner.style.display = 'none';
+                navigateToView('historico');
+            } catch (err) {
+                console.error('[IMPORT EXCEL] Erro durante importação:', err);
+                alert('Erro ao importar planilha para o servidor: ' + (err.message || 'Falha de conexão.'));
+                btn.disabled = false;
+                btn.innerText = 'Importar Agora';
             }
-            
-            alert('Importação concluída com sucesso!');
-            const banner = document.getElementById('import-excel-banner');
-            if (banner) banner.style.display = 'none';
-            navigateToView('historico');
         };
         
     } catch (e) {

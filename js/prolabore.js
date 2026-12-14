@@ -1,8 +1,8 @@
 /**
  * Controlador de Interface para o Módulo de Pró-labore (Suporte Multi-sócio)
  */
-import { formatCurrency, formatDateBR } from './utils.js?v=13';
-import { supabase } from './supabase.js?v=13';
+import { formatCurrency, formatDateBR } from './utils.js?v=14';
+import { supabase } from './supabase.js?v=14';
 import {
     getOrCreateDefaultPartners,
     getProlaborePartners,
@@ -14,7 +14,7 @@ import {
     saveProlaboreTransaction,
     deleteProlaboreTransaction,
     copyPreviousMonthTransactions
-} from './db_prolabore.js?v=13';
+} from './db_prolabore.js?v=14';
 
 let currentPartnerId = null;
 let currentPeriod = null;

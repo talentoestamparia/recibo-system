@@ -1,8 +1,8 @@
 /**
  * Sistema de Recibos de Pagamento - Controller de Configurações
  */
-import * as db from './db.js';
-import * as utils from './utils.js';
+import * as db from './db.js?v=14';
+import * as utils from './utils.js?v=14';
 
 let currentLogoBase64 = '';
 

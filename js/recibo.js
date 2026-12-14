@@ -1,8 +1,8 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Editor de Recibo
  */
-import * as db from './db.js';
-import * as utils from './utils.js';
+import * as db from './db.js?v=14';
+import * as utils from './utils.js?v=14';
 
 let currentReceipt = createEmptyReceipt();
 let settings = {};
@@ -372,6 +372,13 @@ function setupEventListeners() {
                 });
             } else if (field === 'periodo') {
                 currentReceipt.periodo = value;
+                const pMatch = value.match(/\b\d{1,2}\/(\d{2})\/(\d{4})\b/) || value.match(/\b(\d{2})\/(\d{4})\b/);
+                if (pMatch) {
+                    const mm = parseInt(pMatch[1], 10);
+                    if (mm >= 1 && mm <= 12) {
+                        currentReceipt.competencia = `${pMatch[1]}/${pMatch[2]}`;
+                    }
+                }
             } else if (field === 'data_emissao_formatada') {
                 currentReceipt.data_emissao = utils.brDateToIso(value);
             }
@@ -596,15 +603,30 @@ async function handleSave() {
     currentReceipt.tipo_recibo = currentReceipt.tipo_recibo || currentReceipt.receipt_type || 'payroll';
     currentReceipt.receipt_type = currentReceipt.tipo_recibo;
     
-    // Salvar no BD
-    const saved = await db.saveReceipt(currentReceipt);
-    currentReceipt.id = saved.id;
-    
-    alert('Recibo de pagamento salvo com sucesso!');
-    
-    // Habilitar botão de duplicação
-    const dupBtn = document.getElementById('recibo-btn-duplicate');
-    if (dupBtn) dupBtn.style.display = 'inline-flex';
+    const btnSave = document.getElementById('recibo-btn-save');
+    if (btnSave) btnSave.disabled = true;
+
+    try {
+        // Salvar no BD (Supabase + cache local)
+        const saved = await db.saveReceipt(currentReceipt);
+        currentReceipt.id = saved.id;
+        currentReceipt.funcionario_id = saved.funcionario_id || currentReceipt.funcionario_id;
+        currentReceipt.competencia = saved.competencia || currentReceipt.competencia;
+        currentReceipt.periodo = saved.periodo || currentReceipt.periodo;
+        currentReceipt.data_emissao = saved.data_emissao || currentReceipt.data_emissao;
+        currentReceipt.valor_liquido = saved.valor_liquido ?? currentReceipt.valor_liquido;
+        
+        alert('Recibo de pagamento salvo com sucesso!');
+        
+        // Habilitar botão de duplicação
+        const dupBtn = document.getElementById('recibo-btn-duplicate');
+        if (dupBtn) dupBtn.style.display = 'inline-flex';
+    } catch (err) {
+        console.error('[RECIBO] Erro ao salvar recibo:', err);
+        alert('Erro ao salvar recibo: ' + (err.message || 'Não foi possível conectar ao servidor.'));
+    } finally {
+        if (btnSave) btnSave.disabled = false;
+    }
 }
 
 function openNewCompetencyModalForSave() {
@@ -665,21 +687,35 @@ function openNewCompetencyModalForSave() {
             });
         }
         
-        delete currentReceipt.modo;
-        delete currentReceipt.origemReciboId;
+        const origemId = currentReceipt.origemReciboId || currentReceipt.source_receipt_id || null;
+        if (origemId) {
+            currentReceipt.source_receipt_id = origemId;
+        }
         
         currentReceipt.tipo_recibo = currentReceipt.tipo_recibo || currentReceipt.receipt_type || 'payroll';
         currentReceipt.receipt_type = currentReceipt.tipo_recibo;
         
-        const saved = await db.saveReceipt(currentReceipt);
-        currentReceipt.id = saved.id;
-        
-        alert('Recibo de pagamento salvo com sucesso!');
-        renderReceiptEditor();
-        recalculateTotals();
-        
-        const dupBtn = document.getElementById('recibo-btn-duplicate');
-        if (dupBtn) dupBtn.style.display = 'inline-flex';
+        try {
+            const saved = await db.saveReceipt(currentReceipt);
+            delete currentReceipt.modo;
+            delete currentReceipt.origemReciboId;
+            currentReceipt.id = saved.id;
+            currentReceipt.funcionario_id = saved.funcionario_id || currentReceipt.funcionario_id;
+            currentReceipt.competencia = saved.competencia || currentReceipt.competencia;
+            currentReceipt.periodo = saved.periodo || currentReceipt.periodo;
+            currentReceipt.data_emissao = saved.data_emissao || currentReceipt.data_emissao;
+            currentReceipt.valor_liquido = saved.valor_liquido ?? currentReceipt.valor_liquido;
+            
+            alert('Recibo de pagamento salvo com sucesso!');
+            renderReceiptEditor();
+            recalculateTotals();
+            
+            const dupBtn = document.getElementById('recibo-btn-duplicate');
+            if (dupBtn) dupBtn.style.display = 'inline-flex';
+        } catch (err) {
+            console.error('[RECIBO] Erro ao salvar recibo duplicado:', err);
+            alert('Erro ao salvar recibo: ' + (err.message || 'Não foi possível conectar ao servidor.'));
+        }
     };
 }
 

@@ -1,8 +1,8 @@
 /**
  * Sistema de Recibos de Pagamento - Controller de Configurações
  */
-import * as db from './db.js?v=14';
-import * as utils from './utils.js?v=14';
+import * as db from './db.js?v=15';
+import * as utils from './utils.js?v=15';
 
 let currentLogoBase64 = '';
 
@@ -115,8 +115,13 @@ async function handleSaveSettings(e) {
         cor_principal
     };
     
-    await db.saveSettings(settings);
-    alert('Configurações salvas com sucesso! As alterações serão aplicadas em todo o sistema.');
+    try {
+        await db.saveSettings(settings);
+        alert('Configurações salvas com sucesso no servidor! As alterações serão aplicadas em todo o sistema.');
+    } catch (err) {
+        console.error('[CONFIG] Erro ao salvar configurações:', err);
+        alert('Erro ao salvar configurações no servidor: ' + (err.message || 'Falha de conexão.'));
+    }
 }
 
 /**

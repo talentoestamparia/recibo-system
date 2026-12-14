@@ -1,8 +1,8 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Painel de Férias
  */
-import * as db from './db.js?v=14';
-import * as utils from './utils.js?v=14';
+import * as db from './db.js?v=15';
+import * as utils from './utils.js?v=15';
 
 export async function initVacations() {
     await loadVacationBoards();
@@ -112,17 +112,22 @@ function renderBoardList(containerId, list, type) {
         // Listener para atualizar o status diretamente do card
         const select = card.querySelector('.status-select-inline');
         select.onchange = async (e) => {
+            const previousStatus = emp.ferias_status;
             const newStatus = e.target.value;
             emp.ferias_status = newStatus;
-            
-            // Se mudou para concluída ou andamento e as férias passaram, ou quer manter o histórico, salva
-            await db.saveEmployee(emp);
-            
-            // Notificar alteração para atualizar outras telas (dashboard)
-            window.dispatchEvent(new CustomEvent('employeeSaved', { detail: emp }));
-            
-            // Recarregar os quadros
-            await loadVacationBoards();
+            select.disabled = true;
+
+            try {
+                await db.saveEmployee(emp);
+                window.dispatchEvent(new CustomEvent('employeeSaved', { detail: emp }));
+                await loadVacationBoards();
+            } catch (err) {
+                console.error('[FÉRIAS] Erro ao atualizar status das férias:', err);
+                emp.ferias_status = previousStatus;
+                select.value = previousStatus;
+                select.disabled = false;
+                alert('Erro ao salvar status das férias no servidor: ' + (err.message || 'Falha de conexão.'));
+            }
         };
         
         container.appendChild(card);

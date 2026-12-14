@@ -1,7 +1,7 @@
 /**
- * Camada de Acesso a Dados do Supabase (employees, receipts, receipt_items)
+ * Camada de Acesso a Dados do Supabase (employees, vacations, receipts, receipt_items, company_settings)
  */
-import { supabase } from './supabase.js?v=14';
+import { supabase } from './supabase.js?v=15';
 
 /**
  * Busca a lista de funcionários cadastrados no Supabase para o usuário logado
@@ -240,4 +240,156 @@ export async function deleteReceiptFromSupabase(id) {
     }
 
     return true;
+}
+
+// ============================================================================
+// FÉRIAS (vacations)
+// ============================================================================
+
+/**
+ * Busca todos os registros de férias do usuário autenticado
+ * @returns {Promise<Array>}
+ */
+export async function fetchVacationsFromSupabase() {
+    if (!supabase) return null;
+
+    const { data, error } = await supabase
+        .from('vacations')
+        .select('*')
+        .order('updated_at', { ascending: false })
+        .order('created_at', { ascending: false });
+
+    if (error) {
+        throw new Error(error.message);
+    }
+
+    return data || [];
+}
+
+/**
+ * Cria ou atualiza o registro de férias de um funcionário no Supabase
+ * @param {string|null} vacationId
+ * @param {string} employeeId
+ * @param {Object} vacationData
+ * @returns {Promise<Object>}
+ */
+export async function upsertVacationInSupabase(vacationId, employeeId, vacationData) {
+    if (!supabase) return null;
+
+    let targetId = vacationId || null;
+
+    // Se não temos o ID do registro de férias, verificar se já existe um para este funcionário
+    if (!targetId) {
+        const { data: existing, error: findError } = await supabase
+            .from('vacations')
+            .select('id')
+            .eq('employee_id', employeeId)
+            .order('updated_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+        if (findError) {
+            throw new Error(findError.message);
+        }
+        if (existing?.id) {
+            targetId = existing.id;
+        }
+    }
+
+    if (targetId) {
+        const { data, error } = await supabase
+            .from('vacations')
+            .update(vacationData)
+            .eq('id', targetId)
+            .select('*')
+            .single();
+
+        if (error) {
+            throw new Error(error.message);
+        }
+        return data;
+    } else {
+        const { data, error } = await supabase
+            .from('vacations')
+            .insert(vacationData)
+            .select('*')
+            .single();
+
+        if (error) {
+            throw new Error(error.message);
+        }
+        return data;
+    }
+}
+
+/**
+ * Remove registros de férias de um funcionário quando a data prevista é limpa
+ * @param {string} employeeId
+ * @returns {Promise<boolean>}
+ */
+export async function deleteVacationsByEmployeeFromSupabase(employeeId) {
+    if (!supabase) return false;
+
+    const { error } = await supabase
+        .from('vacations')
+        .delete()
+        .eq('employee_id', employeeId);
+
+    if (error) {
+        throw new Error(error.message);
+    }
+
+    return true;
+}
+
+// ============================================================================
+// CONFIGURAÇÕES DA EMPRESA (company_settings)
+// ============================================================================
+
+/**
+ * Busca as configurações da empresa do usuário autenticado
+ * @returns {Promise<{data: Object|null, tableMissing: boolean}>}
+ */
+export async function fetchCompanySettingsFromSupabase() {
+    if (!supabase) return { data: null, tableMissing: false };
+
+    const { data, error } = await supabase
+        .from('company_settings')
+        .select('*')
+        .maybeSingle();
+
+    if (error) {
+        if (error.code === 'PGRST205' || error.code === '42P01') {
+            return { data: null, tableMissing: true };
+        }
+        throw new Error(error.message);
+    }
+
+    return { data: data || null, tableMissing: false };
+}
+
+/**
+ * Cria ou atualiza as configurações da empresa do usuário autenticado
+ * @param {Object} settingsData
+ * @returns {Promise<Object>}
+ */
+export async function upsertCompanySettingsInSupabase(settingsData) {
+    if (!supabase) return null;
+
+    const { data, error } = await supabase
+        .from('company_settings')
+        .upsert(settingsData, { onConflict: 'user_id' })
+        .select('*')
+        .single();
+
+    if (error) {
+        if (error.code === 'PGRST205' || error.code === '42P01') {
+            const missingErr = new Error('A tabela company_settings ainda não foi criada no Supabase. Execute a migration SQL no painel do Supabase.');
+            missingErr.code = 'TABLE_MISSING';
+            throw missingErr;
+        }
+        throw new Error(error.message);
+    }
+
+    return data;
 }

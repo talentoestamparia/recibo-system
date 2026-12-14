@@ -1,9 +1,9 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Dashboard
  */
-import * as db from './db.js?v=14';
-import * as utils from './utils.js?v=14';
-import { EXCEL_RECEIPTS } from './excel_data.js?v=14';
+import * as db from './db.js?v=15';
+import * as utils from './utils.js?v=15';
+import { EXCEL_RECEIPTS } from './excel_data.js?v=15';
 
 let cachedEmployees = [];
 let cachedReceipts = [];

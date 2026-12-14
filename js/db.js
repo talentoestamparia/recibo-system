@@ -20,8 +20,8 @@
  *        return data;
  *    }
  */
-import { supabase } from './supabase.js?v=14';
-import * as remoteDb from './db_supabase.js?v=14';
+import { supabase } from './supabase.js?v=15';
+import * as remoteDb from './db_supabase.js?v=15';
 
 // Chaves do LocalStorage
 const KEYS = {
@@ -35,6 +35,22 @@ const KEYS = {
 const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 let hasCheckedReceiptMigration = false;
 let pendingReceiptMigration = null;
+let hasCheckedVacationMigration = false;
+let hasCheckedSettingsMigration = false;
+
+const VACATION_STATUS_TO_REMOTE = {
+    pendente: 'pending',
+    programada: 'scheduled',
+    andamento: 'in_progress',
+    concluida: 'completed'
+};
+
+const VACATION_STATUS_FROM_REMOTE = {
+    pending: 'pendente',
+    scheduled: 'programada',
+    in_progress: 'andamento',
+    completed: 'concluida'
+};
 
 function isUuid(val) {
     return typeof val === 'string' && UUID_REGEX.test(val);
@@ -154,22 +170,125 @@ function initializeDB() {
 // Inicializar na importação
 initializeDB();
 
-// --- CONFIGURAÇÕES ---
+// --- CONFIGURAÇÕES (SUPABASE + CACHE LOCAL) ---
+
+function mapRemoteSettingsToApp(remote) {
+    if (!remote) return { ...DEFAULT_SETTINGS };
+    return {
+        empresa_nome: remote.company_name || DEFAULT_SETTINGS.empresa_nome,
+        empresa_cnpj: remote.cnpj || DEFAULT_SETTINGS.empresa_cnpj,
+        empresa_cidade: remote.city || DEFAULT_SETTINGS.empresa_cidade,
+        empresa_logo: remote.logo_data || '',
+        cor_principal: remote.primary_color || DEFAULT_SETTINGS.cor_principal
+    };
+}
+
+function isCustomLocalSettings(localSettings) {
+    if (!localSettings) return false;
+    return (
+        (localSettings.empresa_nome && localSettings.empresa_nome !== DEFAULT_SETTINGS.empresa_nome) ||
+        (localSettings.empresa_cnpj && localSettings.empresa_cnpj !== DEFAULT_SETTINGS.empresa_cnpj) ||
+        (localSettings.empresa_cidade && localSettings.empresa_cidade !== DEFAULT_SETTINGS.empresa_cidade) ||
+        Boolean(localSettings.empresa_logo) ||
+        (localSettings.cor_principal && localSettings.cor_principal !== DEFAULT_SETTINGS.cor_principal)
+    );
+}
 
 export async function getSettings() {
-    return new Promise((resolve) => {
-        const data = localStorage.getItem(KEYS.SETTINGS);
-        resolve(data ? JSON.parse(data) : DEFAULT_SETTINGS);
-    });
+    if (supabase) {
+        let session = null;
+        try {
+            const res = await supabase.auth.getSession();
+            session = res.data.session;
+        } catch (err) {
+            console.error('[AUTH ERROR] Falha ao recuperar sessão para configurações:', err.message);
+        }
+
+        if (session) {
+            try {
+                const { data: remote, tableMissing } = await remoteDb.fetchCompanySettingsFromSupabase();
+                if (!tableMissing) {
+                    if (remote) {
+                        const mapped = mapRemoteSettingsToApp(remote);
+                        localStorage.setItem(KEYS.SETTINGS, JSON.stringify(mapped));
+                        return mapped;
+                    }
+
+                    // Se ainda não há registro no servidor, migrar configurações locais customizadas automaticamente
+                    if (!hasCheckedSettingsMigration) {
+                        hasCheckedSettingsMigration = true;
+                        const localRaw = localStorage.getItem(KEYS.SETTINGS);
+                        const localParsed = localRaw ? JSON.parse(localRaw) : null;
+                        if (isCustomLocalSettings(localParsed)) {
+                            try {
+                                const { data: { user } } = await supabase.auth.getUser();
+                                if (user) {
+                                    const migrated = await remoteDb.upsertCompanySettingsInSupabase({
+                                        user_id: user.id,
+                                        company_name: localParsed.empresa_nome || DEFAULT_SETTINGS.empresa_nome,
+                                        cnpj: localParsed.empresa_cnpj || DEFAULT_SETTINGS.empresa_cnpj,
+                                        city: localParsed.empresa_cidade || DEFAULT_SETTINGS.empresa_cidade,
+                                        logo_data: localParsed.empresa_logo || null,
+                                        primary_color: localParsed.cor_principal || DEFAULT_SETTINGS.cor_principal
+                                    });
+                                    const mapped = mapRemoteSettingsToApp(migrated);
+                                    localStorage.setItem(KEYS.SETTINGS, JSON.stringify(mapped));
+                                    console.log('[DB MIGRATION] Configurações migradas para o Supabase.');
+                                    return mapped;
+                                }
+                            } catch (migErr) {
+                                console.warn('[DB MIGRATION] Falha ao migrar configurações locais:', migErr.message);
+                            }
+                        }
+                    }
+
+                    return { ...DEFAULT_SETTINGS };
+                }
+            } catch (err) {
+                console.error('[DB ERROR] Falha ao buscar configurações do Supabase:', err.message);
+            }
+        }
+    }
+
+    const data = localStorage.getItem(KEYS.SETTINGS);
+    return data ? JSON.parse(data) : { ...DEFAULT_SETTINGS };
 }
 
 export async function saveSettings(settings) {
-    return new Promise((resolve) => {
-        localStorage.setItem(KEYS.SETTINGS, JSON.stringify(settings));
-        // Disparar evento customizado para notificar mudança de tema/configurações
-        window.dispatchEvent(new CustomEvent('settingsChanged', { detail: settings }));
-        resolve(settings);
-    });
+    if (supabase) {
+        let session = null;
+        try {
+            const res = await supabase.auth.getSession();
+            session = res.data.session;
+        } catch (err) {
+            console.error('[AUTH ERROR] Falha ao obter sessão para salvar configurações:', err.message);
+        }
+
+        if (session) {
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) throw new Error('Sessão inválida ou expirada no Supabase.');
+
+            const remotePayload = {
+                user_id: user.id,
+                company_name: settings.empresa_nome || DEFAULT_SETTINGS.empresa_nome,
+                cnpj: settings.empresa_cnpj || DEFAULT_SETTINGS.empresa_cnpj,
+                city: settings.empresa_cidade || DEFAULT_SETTINGS.empresa_cidade,
+                logo_data: settings.empresa_logo || null,
+                primary_color: settings.cor_principal || DEFAULT_SETTINGS.cor_principal
+            };
+
+            const savedRemote = await remoteDb.upsertCompanySettingsInSupabase(remotePayload);
+            const mapped = mapRemoteSettingsToApp(savedRemote);
+            localStorage.setItem(KEYS.SETTINGS, JSON.stringify(mapped));
+            window.dispatchEvent(new CustomEvent('settingsChanged', { detail: mapped }));
+            console.log('[DB STATUS] Configurações salvas com sucesso no Supabase.');
+            return mapped;
+        }
+    }
+
+    localStorage.setItem(KEYS.SETTINGS, JSON.stringify(settings));
+    window.dispatchEvent(new CustomEvent('settingsChanged', { detail: settings }));
+    return settings;
 }
 
 // --- FUNCIONÁRIOS ---
@@ -218,16 +337,63 @@ export async function getEmployees() {
 
         if (session) {
             try {
-                const remoteList = await remoteDb.fetchEmployeesFromSupabase();
+                const [remoteList, remoteVacations] = await Promise.all([
+                    remoteDb.fetchEmployeesFromSupabase(),
+                    remoteDb.fetchVacationsFromSupabase().catch(err => {
+                        console.warn('[DB WARN] Falha ao buscar férias do Supabase:', err.message);
+                        return [];
+                    })
+                ]);
+
                 if (remoteList) {
-                    console.log('[DB STATUS] Funcionários sincronizados com sucesso.');
-                    // Recuperar lista local atual para preservar os dados de férias (não migrados nesta etapa)
+                    console.log('[DB STATUS] Funcionários e férias sincronizados com sucesso.');
                     const localData = localStorage.getItem(KEYS.EMPLOYEES);
                     const localList = localData ? JSON.parse(localData) : [];
-                    
+
+                    // Mapear última férias registrada por employee_id no Supabase
+                    const vacationsByEmployee = new Map();
+                    (remoteVacations || []).forEach(v => {
+                        if (!vacationsByEmployee.has(v.employee_id)) {
+                            vacationsByEmployee.set(v.employee_id, v);
+                        }
+                    });
+
+                    // Migrar férias locais antigas (uma vez) para funcionários sem registro em public.vacations
+                    if (!hasCheckedVacationMigration && localList.length > 0) {
+                        hasCheckedVacationMigration = true;
+                        try {
+                            const { data: { user } } = await supabase.auth.getUser();
+                            if (user) {
+                                for (const remote of remoteList) {
+                                    if (vacationsByEmployee.has(remote.id)) continue;
+                                    const localItem = localList.find(l => l.id === remote.id || normalizeName(l.nome) === normalizeName(remote.name));
+                                    if (localItem && localItem.ferias_data_prevista && /^\d{4}-\d{2}-\d{2}/.test(localItem.ferias_data_prevista)) {
+                                        try {
+                                            const migratedVac = await remoteDb.upsertVacationInSupabase(null, remote.id, {
+                                                user_id: user.id,
+                                                employee_id: remote.id,
+                                                start_date: localItem.ferias_data_prevista.substring(0, 10),
+                                                days: parseInt(localItem.ferias_dias, 10) || 30,
+                                                status: VACATION_STATUS_TO_REMOTE[localItem.ferias_status] || 'pending',
+                                                notes: null
+                                            });
+                                            if (migratedVac) {
+                                                vacationsByEmployee.set(remote.id, migratedVac);
+                                                console.log('[DB MIGRATION] Férias migradas para o Supabase:', remote.name);
+                                            }
+                                        } catch (vacMigErr) {
+                                            console.warn('[DB MIGRATION] Erro ao migrar férias de', remote.name, vacMigErr.message);
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (authErr) {
+                            console.warn('[DB MIGRATION] Falha ao verificar usuário para migração de férias:', authErr.message);
+                        }
+                    }
+
                     const syncedList = remoteList.map(remote => {
-                        // Tentar achar correspondente local por ID ou por nome
-                        const localItem = localList.find(l => l.id === remote.id || l.nome === remote.name);
+                        const vac = vacationsByEmployee.get(remote.id);
                         return {
                             id: remote.id,
                             nome: remote.name,
@@ -239,13 +405,13 @@ export async function getEmployees() {
                             observacoes: remote.notes || '',
                             created_at: remote.created_at,
                             updated_at: remote.updated_at,
-                            // Preservar propriedades de férias no LocalStorage
-                            ferias_data_prevista: localItem?.ferias_data_prevista || '',
-                            ferias_dias: localItem?.ferias_dias || 30,
-                            ferias_status: localItem?.ferias_status || 'pendente'
+                            ferias_id: vac?.id || '',
+                            ferias_data_prevista: vac?.start_date ? String(vac.start_date).substring(0, 10) : '',
+                            ferias_dias: vac?.days ? parseInt(vac.days, 10) : 30,
+                            ferias_status: vac ? (VACATION_STATUS_FROM_REMOTE[vac.status] || 'pendente') : 'pendente'
                         };
                     });
-                    
+
                     // Atualizar cache
                     localStorage.setItem(KEYS.EMPLOYEES, JSON.stringify(syncedList));
                     return syncedList.sort((a, b) => a.nome.localeCompare(b.nome));
@@ -272,7 +438,14 @@ export async function getEmployeeById(id) {
     const data = localStorage.getItem(KEYS.EMPLOYEES);
     const list = data ? JSON.parse(data) : [];
     const emp = list.find(e => e.id === id);
-    return emp || null;
+    if (emp) return emp;
+
+    // Se não estiver no cache local (ex.: novo navegador), sincronizar do servidor
+    if (supabase) {
+        const synced = await getEmployees();
+        return synced.find(e => e.id === id) || null;
+    }
+    return null;
 }
 
 export async function saveEmployee(employee) {
@@ -300,12 +473,10 @@ export async function saveEmployee(employee) {
                 user_id: user.id
             };
             
-            // Verificar se o ID já é um UUID (já existia no Supabase)
-            const isUuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(employee.id);
             let savedRemote;
             
             try {
-                if (employee.id && isUuid) {
+                if (employee.id && isUuid(employee.id)) {
                     savedRemote = await remoteDb.updateEmployeeInSupabase(employee.id, remoteData);
                 } else {
                     savedRemote = await remoteDb.insertEmployeeToSupabase(remoteData);
@@ -318,6 +489,35 @@ export async function saveEmployee(employee) {
                 console.error('[DB ERROR] Falha ao salvar no Supabase:', err.message);
                 // Bloquear gravação local e lançar erro claro
                 throw new Error('O banco de dados remoto está indisponível ou você não tem permissão para esta alteração. As alterações exigem uma conexão ativa.');
+            }
+
+            // Salvar/Atualizar ou limpar férias na tabela public.vacations
+            try {
+                if (employee.ferias_data_prevista && /^\d{4}-\d{2}-\d{2}/.test(employee.ferias_data_prevista)) {
+                    const vacPayload = {
+                        user_id: user.id,
+                        employee_id: employee.id,
+                        start_date: employee.ferias_data_prevista.substring(0, 10),
+                        days: parseInt(employee.ferias_dias, 10) || 30,
+                        status: VACATION_STATUS_TO_REMOTE[employee.ferias_status] || 'pending',
+                        notes: null
+                    };
+                    const vacId = isUuid(employee.ferias_id) ? employee.ferias_id : null;
+                    const savedVac = await remoteDb.upsertVacationInSupabase(vacId, employee.id, vacPayload);
+                    if (savedVac) {
+                        employee.ferias_id = savedVac.id;
+                        employee.ferias_data_prevista = String(savedVac.start_date).substring(0, 10);
+                        employee.ferias_dias = parseInt(savedVac.days, 10) || 30;
+                        employee.ferias_status = VACATION_STATUS_FROM_REMOTE[savedVac.status] || 'pendente';
+                        console.log('[DB STATUS] Férias salvas com sucesso no Supabase.');
+                    }
+                } else if (employee.ferias_data_prevista === '') {
+                    await remoteDb.deleteVacationsByEmployeeFromSupabase(employee.id);
+                    employee.ferias_id = '';
+                }
+            } catch (vacErr) {
+                console.error('[DB ERROR] Funcionário salvo, mas erro ao salvar férias no Supabase:', vacErr.message);
+                throw new Error('Funcionário salvo, mas houve erro ao salvar os dados de férias no servidor: ' + vacErr.message);
             }
             
             // Salvar no LocalStorage cache (somente após sucesso no Supabase)
@@ -358,8 +558,6 @@ export async function saveEmployee(employee) {
 }
 
 export async function deleteEmployee(id) {
-    const isUuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id);
-    
     if (supabase) {
         let session = null;
         try {
@@ -370,14 +568,14 @@ export async function deleteEmployee(id) {
         }
 
         if (session) {
-            if (isUuid) {
+            if (isUuid(id)) {
                 try {
                     await remoteDb.deleteEmployeeFromSupabase(id);
                     console.log('[DB STATUS] Funcionário excluído com sucesso do Supabase.');
                 } catch (err) {
                     console.error('[DB ERROR] Falha ao excluir no Supabase:', err.message);
                     // Bloquear exclusão local e lançar erro claro
-                    throw new Error('O banco de dados remoto está indisponível ou você não tem permissão para esta exclusão. As alterações exigem uma conexão ativa.');
+                    throw new Error('O banco de dados remoto está indisponível ou este funcionário possui recibos vinculados no servidor.');
                 }
             } else {
                 console.log('[DB STATUS] Excluindo funcionário local herdado.');

@@ -1,8 +1,8 @@
 /**
  * Sistema de Recibos de Pagamento - Controller de Funcionários
  */
-import * as db from './db.js?v=14';
-import * as utils from './utils.js?v=14';
+import * as db from './db.js?v=15';
+import * as utils from './utils.js?v=15';
 
 let employeesList = [];
 

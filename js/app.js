@@ -1,16 +1,16 @@
 /**
  * Sistema de Recibos de Pagamento - SPA App Core
  */
-import * as db from './db.js?v=14';
-import { applyThemeSettings, initSettings } from './configuracoes.js?v=14';
-import { initDashboard, checkExcelImport } from './dashboard.js?v=14';
-import { initEmployees } from './funcionarios.js?v=14';
-import { initHistory } from './historico.js?v=14';
-import { initVacations } from './ferias.js?v=14';
-import { initReceipt } from './recibo.js?v=14';
-import { initProlabore } from './prolabore.js?v=14';
+import * as db from './db.js?v=15';
+import { applyThemeSettings, initSettings } from './configuracoes.js?v=15';
+import { initDashboard, checkExcelImport } from './dashboard.js?v=15';
+import { initEmployees } from './funcionarios.js?v=15';
+import { initHistory } from './historico.js?v=15';
+import { initVacations } from './ferias.js?v=15';
+import { initReceipt } from './recibo.js?v=15';
+import { initProlabore } from './prolabore.js?v=15';
 
-import { supabase, login, logout, getSession, onAuthStateChange } from './supabase.js?v=14';
+import { supabase, login, logout, getSession, onAuthStateChange } from './supabase.js?v=15';
 
 // Mapeamento de inicializadores de view
 const VIEW_INITIALIZERS = {
@@ -190,7 +190,7 @@ async function initializeAuthentication() {
             spinner.classList.remove('d-none');
             submitBtn.disabled = true;
             
-            const { resetPassword } = await import('./supabase.js?v=14');
+            const { resetPassword } = await import('./supabase.js?v=15');
             const { error } = await resetPassword(email);
             
             spinner.classList.add('d-none');
@@ -236,7 +236,7 @@ async function initializeAuthentication() {
             spinner.classList.remove('d-none');
             submitBtn.disabled = true;
             
-            const { updatePassword } = await import('./supabase.js?v=14');
+            const { updatePassword } = await import('./supabase.js?v=15');
             const { error } = await updatePassword(password);
             
             spinner.classList.add('d-none');

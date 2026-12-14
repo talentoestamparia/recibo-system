@@ -1,9 +1,9 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Histórico de Recibos
  */
-import * as db from './db.js?v=14';
-import * as utils from './utils.js?v=14';
-import { supabase } from './supabase.js?v=14';
+import * as db from './db.js?v=15';
+import * as utils from './utils.js?v=15';
+import { supabase } from './supabase.js?v=15';
 
 let unifiedList = [];
 let navigateToViewFn = null;

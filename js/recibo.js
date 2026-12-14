@@ -1,8 +1,8 @@
 /**
  * Sistema de Recibos de Pagamento - Controller do Editor de Recibo
  */
-import * as db from './db.js?v=14';
-import * as utils from './utils.js?v=14';
+import * as db from './db.js?v=15';
+import * as utils from './utils.js?v=15';
 
 let currentReceipt = createEmptyReceipt();
 let settings = {};
